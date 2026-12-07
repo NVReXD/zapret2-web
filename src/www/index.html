@@ -1,0 +1,358 @@
+<!DOCTYPE html>
+<html lang="ru" data-theme="dark">
+<head>
+	<meta charset="UTF-8">
+	<meta name="viewport" content="width=device-width, initial-scale=1.0">
+	<title>Zapret2 Web</title>
+	<link rel="stylesheet" href="style.css">
+</head>
+<body>
+	<!-- Auth Screen -->
+	<div id="auth-screen" class="auth-wrap hidden">
+		<div class="auth-card">
+			<div class="auth-logo">
+				<span class="logo-badge">Z2</span>
+				<div>
+					<h1>Zapret2 Web</h1>
+					<p class="muted" data-i18n="auth_sub">nfqws2 Control Panel</p>
+				</div>
+			</div>
+			<div id="auth-setup-note" class="alert alert-info hidden" data-i18n="auth_setup_note">
+				Первый запуск: задайте пароль для доступа к панели управления.
+			</div>
+			<form id="auth-form">
+				<label class="field">
+					<span data-i18n="password">Пароль</span>
+					<input type="password" id="auth-password" autocomplete="current-password" required minlength="4">
+				</label>
+				<label class="field hidden" id="auth-confirm-wrap">
+					<span data-i18n="password_confirm">Подтверждение пароля</span>
+					<input type="password" id="auth-password-confirm" autocomplete="new-password">
+				</label>
+				<div id="auth-error" class="alert alert-danger hidden"></div>
+				<button type="submit" class="btn btn-primary btn-block" id="auth-submit" data-i18n="login_btn">Войти</button>
+			</form>
+			<div class="auth-footer">
+				<button type="button" class="btn btn-ghost btn-sm" id="auth-lang-btn">RU / EN</button>
+				<button type="button" class="btn btn-ghost btn-sm" id="auth-theme-btn">☀ / ☾</button>
+			</div>
+		</div>
+	</div>
+
+	<!-- Main App -->
+	<div id="app" class="hidden">
+		<header class="topbar">
+			<div class="topbar-left">
+				<span class="logo-badge">Z2</span>
+				<div class="brand">
+					<span class="brand-title">Zapret2</span>
+					<span id="status-pill" class="pill pill-off">
+						<span class="dot"></span>
+						<span id="status-text">...</span>
+					</span>
+				</div>
+				<div class="status-meta" id="status-meta"></div>
+			</div>
+			<div class="topbar-actions">
+				<button class="btn btn-success btn-sm" onclick="svcAction('start')" data-i18n="btn_start">Старт</button>
+				<button class="btn btn-danger btn-sm" onclick="svcAction('stop')" data-i18n="btn_stop">Стоп</button>
+				<button class="btn btn-warning btn-sm" onclick="svcAction('restart')" data-i18n="btn_restart">Перезапуск</button>
+				<span class="divider"></span>
+				<button class="btn btn-ghost btn-sm" id="debug-export-btn" onclick="openDebugExport()" title="Export Debug Markdown">Debug MD</button>
+				<button class="btn btn-ghost btn-sm" id="lang-toggle" title="Language">RU</button>
+				<button class="btn btn-ghost btn-sm" id="theme-toggle" title="Theme">☾</button>
+				<button class="btn btn-ghost btn-sm" onclick="logout()" data-i18n="btn_logout">Выход</button>
+			</div>
+		</header>
+
+		<nav class="tabs">
+			<button class="tab active" data-tab="strategy" data-i18n="tab_strategy">Стратегии</button>
+			<button class="tab" data-tab="domains" data-i18n="tab_domains">Домены</button>
+			<button class="tab" data-tab="ipset" data-i18n="tab_ipset">IP-списки</button>
+			<button class="tab" data-tab="diag" data-i18n="tab_diag">Диагностика и логи</button>
+			<button class="tab" data-tab="settings" data-i18n="tab_settings">Настройки</button>
+		</nav>
+
+		<main class="container">
+			<div id="toast-box" class="toast-box"></div>
+
+			<!-- TAB: STRATEGY -->
+			<section id="tab-strategy" class="tab-pane active">
+				<div class="toolbar">
+					<div class="btn-group">
+						<button class="btn btn-sm active" id="mode-visual-btn" onclick="setConfigMode('visual')" data-i18n="mode_visual">Конструктор (--new)</button>
+						<button class="btn btn-sm" id="mode-raw-btn" onclick="setConfigMode('raw')" data-i18n="mode_raw">Raw-конфиг</button>
+					</div>
+					<div class="toolbar-right">
+						<select id="config-backup-select" class="input-sm"></select>
+						<button class="btn btn-sm" onclick="restoreConfigBackup()" data-i18n="btn_restore">Откатить</button>
+						<button class="btn btn-sm" onclick="saveConfig(false)" data-i18n="btn_save">Сохранить</button>
+						<button class="btn btn-primary btn-sm" onclick="saveConfig(true)" data-i18n="btn_save_restart">Сохранить и перезапустить</button>
+					</div>
+				</div>
+
+				<div id="config-visual-pane">
+					<div class="card">
+						<div class="card-header">
+							<h3 data-i18n="cfg_main_params">Основные параметры (/opt/zapret2/config)</h3>
+						</div>
+						<div class="grid-3">
+							<label class="field">
+								<span>NFQWS2_ENABLE</span>
+								<select id="cfg-NFQWS2_ENABLE">
+									<option value="1">1 (Enabled)</option>
+									<option value="0">0 (Disabled)</option>
+								</select>
+							</label>
+							<label class="field">
+								<span>INIT_APPLY_FW</span>
+								<select id="cfg-INIT_APPLY_FW">
+									<option value="1">1</option>
+									<option value="0">0</option>
+								</select>
+							</label>
+							<label class="field">
+								<span>MODE_FILTER</span>
+								<select id="cfg-MODE_FILTER">
+									<option value="hostlist">hostlist</option>
+									<option value="autohostlist">autohostlist</option>
+									<option value="ipset">ipset</option>
+									<option value="none">none</option>
+								</select>
+							</label>
+							<label class="field">
+								<span>NFQWS2_PORTS_TCP</span>
+								<input type="text" id="cfg-NFQWS2_PORTS_TCP" placeholder="80,443">
+							</label>
+							<label class="field">
+								<span>NFQWS2_PORTS_UDP</span>
+								<input type="text" id="cfg-NFQWS2_PORTS_UDP" placeholder="443,50000-50099">
+							</label>
+							<label class="field">
+								<span>NFQWS2_TCP_PKT_OUT / IN</span>
+								<div class="row-2">
+									<input type="text" id="cfg-NFQWS2_TCP_PKT_OUT" placeholder="OUT (9)">
+									<input type="text" id="cfg-NFQWS2_TCP_PKT_IN" placeholder="IN (3)">
+								</div>
+							</label>
+							<label class="field">
+								<span>NFQWS2_UDP_PKT_OUT / IN</span>
+								<div class="row-2">
+									<input type="text" id="cfg-NFQWS2_UDP_PKT_OUT" placeholder="OUT (9)">
+									<input type="text" id="cfg-NFQWS2_UDP_PKT_IN" placeholder="IN (0)">
+								</div>
+							</label>
+							<label class="field">
+								<span>AUTOHOSTLIST_RETRANS / FAIL</span>
+								<div class="row-2">
+									<input type="text" id="cfg-AUTOHOSTLIST_RETRANS_THRESHOLD" placeholder="RETRANS">
+									<input type="text" id="cfg-AUTOHOSTLIST_FAIL_THRESHOLD" placeholder="FAIL">
+								</div>
+							</label>
+							<label class="field">
+								<span>AUTOHOSTLIST_FAIL_TIME / DEBUGLOG</span>
+								<div class="row-2">
+									<input type="text" id="cfg-AUTOHOSTLIST_FAIL_TIME" placeholder="TIME">
+									<input type="text" id="cfg-AUTOHOSTLIST_DEBUGLOG" placeholder="0/1">
+								</div>
+							</label>
+						</div>
+					</div>
+
+					<div class="card mt-3">
+						<div class="card-header row-between">
+							<h3 data-i18n="cfg_blobs_title">Глобальные блобы (--blob=...)</h3>
+							<div class="row-inline">
+								<select id="global-fake-sel" class="input-sm"></select>
+								<button class="btn btn-sm" type="button" onclick="insertGlobalFakeBlob()">+ Blob</button>
+							</div>
+						</div>
+						<textarea id="cfg-global-blobs" class="code-area" rows="3" spellcheck="false" placeholder="--blob=tls_google:@/opt/zapret2/files/fake/tls_clienthello_www_google_com.bin"></textarea>
+					</div>
+
+					<div class="section-head">
+						<h3 data-i18n="cfg_blocks_title">Блоки стратегий (NFQWS2_OPT / --new)</h3>
+						<button class="btn btn-primary btn-sm" onclick="addStrategyBlock()" data-i18n="btn_add_block">+ Добавить блок --new</button>
+					</div>
+					<div id="blocks-list" class="blocks-list"></div>
+				</div>
+
+				<div id="config-raw-pane" class="hidden">
+					<div class="card">
+						<textarea id="cfg-raw-textarea" class="code-area" rows="24" spellcheck="false"></textarea>
+					</div>
+				</div>
+			</section>
+
+			<!-- TAB: DOMAINS -->
+			<section id="tab-domains" class="tab-pane hidden">
+				<div class="toolbar">
+					<div class="btn-group">
+						<button class="btn btn-sm active" id="list-hosts_user-btn" onclick="loadDomainList('hosts_user')">zapret-hosts-user.txt</button>
+						<button class="btn btn-sm" id="list-hosts_exclude-btn" onclick="loadDomainList('hosts_exclude')">zapret-hosts-user-exclude.txt</button>
+					</div>
+					<div class="toolbar-right">
+						<select id="domain-backup-select" class="input-sm"></select>
+						<button class="btn btn-sm" onclick="restoreListBackup('domain')" data-i18n="btn_restore">Откатить</button>
+						<button class="btn btn-sm" onclick="saveDomainList(false)" data-i18n="btn_save">Сохранить</button>
+						<button class="btn btn-primary btn-sm" onclick="saveDomainList(true)" data-i18n="btn_save_restart">Сохранить и перезапустить</button>
+					</div>
+				</div>
+
+				<div id="v2raya-banner" class="alert alert-info hidden"></div>
+
+				<div class="grid-2-asym">
+					<div class="card">
+						<div class="card-header">
+							<h3 data-i18n="dom_add_title">Добавить домены</h3>
+						</div>
+						<p class="muted small" data-i18n="dom_add_hint">Вставьте один или несколько доменов/URL (по одному на строку или через пробел/запятую). Протокол, путь и дубли удаляются автоматически.</p>
+						<textarea id="domain-add-input" class="code-area" rows="5" placeholder="https://example.com/path&#10;youtube.com"></textarea>
+						<div class="mt-2">
+							<button class="btn btn-primary btn-sm" onclick="addDomainsFromInput()" data-i18n="btn_add">Добавить в список</button>
+						</div>
+					</div>
+
+					<div class="card">
+						<div class="card-header row-between">
+							<h3><span data-i18n="dom_list_title">Список</span> (<span id="domain-count">0</span>)</h3>
+							<input type="text" id="domain-search" class="input-sm" placeholder="Поиск..." oninput="renderDomainTable()">
+						</div>
+						<div id="domain-table-wrap" class="list-scroll"></div>
+					</div>
+				</div>
+			</section>
+
+			<!-- TAB: IPSET -->
+			<section id="tab-ipset" class="tab-pane hidden">
+				<div class="grid-2-asym">
+					<!-- ipset-all.txt -->
+					<div class="card">
+						<div class="card-header row-between">
+							<h3>ipset-all.txt</h3>
+							<button class="btn btn-primary btn-sm" id="ipset-update-btn" onclick="updateIpsetAll()" data-i18n="btn_update_ipset">Обновить сейчас</button>
+						</div>
+						<div id="ipset-stats-box" class="stats-grid"></div>
+						<div class="row-between mt-3">
+							<label class="switch-row">
+								<input type="checkbox" id="ipset-cron-toggle" onchange="toggleIpsetCron(this.checked)">
+								<span data-i18n="ipset_cron_label">Автообновление по cron (раз в неделю, Вс 04:00)</span>
+							</label>
+						</div>
+						<div class="row-between mt-3">
+							<select id="ipset-backup-select" class="input-sm"></select>
+							<button class="btn btn-sm" onclick="restoreIpsetBackup()" data-i18n="btn_restore">Откатить</button>
+						</div>
+						<hr class="sep">
+						<h4 data-i18n="ipset_check_title">Проверка IP или домена в ipset-all.txt</h4>
+						<div class="row-inline mt-2">
+							<input type="text" id="ipset-check-input" placeholder="162.159.135.42 или discord.com">
+							<button class="btn btn-sm btn-primary" onclick="checkIpInIpset()" data-i18n="btn_check">Проверить</button>
+						</div>
+						<div id="ipset-check-result" class="mt-2"></div>
+					</div>
+
+					<!-- zapret-ip-exclude.txt -->
+					<div class="card">
+						<div class="card-header row-between">
+							<h3>zapret-ip-exclude.txt (<span id="ipex-count">0</span>)</h3>
+							<div class="btn-group">
+								<select id="ipex-backup-select" class="input-sm"></select>
+								<button class="btn btn-sm" onclick="restoreListBackup('ipex')" data-i18n="btn_restore">Откатить</button>
+								<button class="btn btn-primary btn-sm" onclick="saveIpExclude(true)" data-i18n="btn_save_restart">Сохранить и перезапустить</button>
+							</div>
+						</div>
+						<div class="row-inline mt-2">
+							<input type="text" id="ipex-add-input" placeholder="192.168.0.0/16, 10.0.0.0/8">
+							<button class="btn btn-sm btn-primary" onclick="addIpExclude()" data-i18n="btn_add">Добавить</button>
+							<input type="text" id="ipex-search" class="input-sm" placeholder="Поиск..." oninput="renderIpExclude()">
+						</div>
+						<div id="ipex-table-wrap" class="list-scroll mt-2"></div>
+					</div>
+				</div>
+			</section>
+
+			<!-- TAB: DIAGNOSTICS & LOGS -->
+			<section id="tab-diag" class="tab-pane hidden">
+				<div class="card">
+					<div class="card-header">
+						<h3 data-i18n="diag_title">Быстрая проверка домена с роутера (nslookup + curl)</h3>
+					</div>
+					<div class="row-inline">
+						<input type="text" id="diag-domain-input" placeholder="youtube.com">
+						<button class="btn btn-primary btn-sm" id="diag-run-btn" onclick="runDiag()" data-i18n="btn_check">Проверить</button>
+					</div>
+					<p class="muted small mt-2" data-i18n="diag_output_note">
+						Примечание: curl выполняется с самого роутера (цепочка OUTPUT). Если v2rayA перехватывает локальный трафик или Zapret2 настроен только на LAN-форвардинг, результат может отличаться от клиентского устройства.
+					</p>
+					<div id="diag-result" class="mt-3 hidden"></div>
+				</div>
+
+				<div class="card mt-3">
+					<div class="card-header row-between">
+						<h3 data-i18n="logs_title">Системные логи (logread | zapret / nfqws)</h3>
+						<button class="btn btn-sm" onclick="loadLogs()" data-i18n="btn_refresh">Обновить</button>
+					</div>
+					<div id="init-status-box" class="code-box small mb-2"></div>
+					<pre id="logs-box" class="code-box"></pre>
+				</div>
+			</section>
+
+			<!-- TAB: SETTINGS -->
+			<section id="tab-settings" class="tab-pane hidden">
+				<div class="grid-2-asym">
+					<div class="card">
+						<div class="card-header">
+							<h3 data-i18n="set_general">Настройки обновлений и бэкапов</h3>
+						</div>
+						<label class="field">
+							<span>URL ipset-all.txt</span>
+							<input type="text" id="set-ipset-url">
+						</label>
+						<label class="field">
+							<span data-i18n="set_proxy">Fallback-прокси v2rayA (curl -x)</span>
+							<input type="text" id="set-v2raya-proxy" placeholder="socks5h://127.0.0.1:20170">
+						</label>
+						<label class="field">
+							<span data-i18n="set_backups">Макс. число бэкапов</span>
+							<input type="number" id="set-max-backups" min="1" max="10" value="3">
+						</label>
+						<button class="btn btn-primary btn-sm mt-2" onclick="saveSettings()" data-i18n="btn_save">Сохранить</button>
+					</div>
+
+					<div class="card">
+						<div class="card-header">
+							<h3 data-i18n="set_password">Смена пароля панели</h3>
+						</div>
+						<label class="field">
+							<span data-i18n="old_password">Текущий пароль</span>
+							<input type="password" id="pw-old">
+						</label>
+						<label class="field">
+							<span data-i18n="new_password">Новый пароль</span>
+							<input type="password" id="pw-new">
+						</label>
+						<button class="btn btn-warning btn-sm mt-2" onclick="changePassword()" data-i18n="btn_change_pw">Сменить пароль</button>
+					</div>
+				</div>
+			</section>
+		</main>
+	</div>
+
+	<div id="debug-modal" class="modal-backdrop hidden">
+		<div class="modal-card">
+			<div class="card-header row-between">
+				<h3>Debug Export (Markdown)</h3>
+				<div class="btn-group">
+					<button class="btn btn-sm" onclick="copyDebugMd()">Copy</button>
+					<button class="btn btn-primary btn-sm" onclick="downloadDebugMd()">Download .md</button>
+					<button class="btn btn-sm btn-ghost" onclick="closeDebugExport()">✕</button>
+				</div>
+			</div>
+			<textarea id="debug-md-text" class="code-area" rows="20" readonly></textarea>
+		</div>
+	</div>
+
+	<script src="app.js"></script>
+</body>
+</html>

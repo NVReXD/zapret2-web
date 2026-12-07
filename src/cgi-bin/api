@@ -1,0 +1,989 @@
+#!/usr/bin/ucode
+'use strict';
+
+import * as fs from 'fs';
+
+const APP_DIR = '/opt/zapret2-web';
+const DATA_DIR = APP_DIR + '/data';
+const BACKUP_DIR = DATA_DIR + '/backups';
+const SESSION_DIR = '/tmp/zapret2-web/sessions';
+const FAIL_FILE = '/tmp/zapret2-web/auth_fails';
+const SETTINGS_FILE = DATA_DIR + '/settings.json';
+const AUTH_FILE = DATA_DIR + '/auth.json';
+const DISABLED_BLOCKS_FILE = DATA_DIR + '/disabled_blocks.json';
+
+const Z2_DIR = '/opt/zapret2';
+const Z2_CONFIG = Z2_DIR + '/config';
+const Z2_INIT = '/etc/init.d/zapret2';
+const Z2_IPSET_DIR = Z2_DIR + '/ipset';
+const Z2_FAKE_DIR = Z2_DIR + '/files/fake';
+
+const DEFAULT_IPSET_URL = 'https://raw.githubusercontent.com/Flowseal/zapret-discord-youtube/refs/heads/main/.service/ipset-service.txt';
+const CRON_FILE = '/etc/crontabs/root';
+const CRON_MARKER = '# zapret2-web-ipset-update';
+
+const LIST_FILES = {
+	hosts_user: Z2_IPSET_DIR + '/zapret-hosts-user.txt',
+	hosts_exclude: Z2_IPSET_DIR + '/zapret-hosts-user-exclude.txt',
+	ip_exclude: Z2_IPSET_DIR + '/zapret-ip-exclude.txt',
+	ipset_all: Z2_IPSET_DIR + '/ipset-all.txt'
+};
+
+// --- Helpers ---
+
+function ensure_dirs() {
+	let dirs = [
+		DATA_DIR, BACKUP_DIR,
+		BACKUP_DIR + '/config',
+		BACKUP_DIR + '/hosts_user',
+		BACKUP_DIR + '/hosts_exclude',
+		BACKUP_DIR + '/ip_exclude',
+		BACKUP_DIR + '/ipset_all',
+		'/tmp/zapret2-web', SESSION_DIR
+	];
+	for (let d in dirs) {
+		if (!fs.stat(d)) fs.mkdir(d);
+	}
+}
+
+function send_json(code, obj, extra_headers) {
+	let status_map = {
+		'200': '200 OK',
+		'400': '400 Bad Request',
+		'401': '401 Unauthorized',
+		'403': '403 Forbidden',
+		'404': '404 Not Found',
+		'429': '429 Too Many Requests',
+		'500': '500 Internal Server Error'
+	};
+	printf('Status: %s\r\n', status_map['' + code] || '200 OK');
+	printf('Content-Type: application/json; charset=utf-8\r\n');
+	printf('Cache-Control: no-store\r\n');
+	if (extra_headers) {
+		for (let h in extra_headers) {
+			printf('%s\r\n', h);
+		}
+	}
+	printf('\r\n%J\n', obj);
+	exit(0);
+}
+
+function shell_quote(s) {
+	return "'" + replace('' + s, "'", "'\\''") + "'";
+}
+
+function run_cmd(cmd) {
+	let p = fs.popen(cmd + ' 2>&1', 'r');
+	if (!p) return { code: -1, output: 'popen failed' };
+	let out = p.read('all') || '';
+	let rc = p.close();
+	return { code: rc, output: out };
+}
+
+function now_stamp() {
+	let t = localtime();
+	return sprintf('%04d%02d%02d_%02d%02d%02d', t.year, t.mon, t.mday, t.hour, t.min, t.sec);
+}
+
+function sha256_str(s) {
+	let res = run_cmd('printf %s ' + shell_quote(s) + ' | sha256sum');
+	let m = match(res.output, /^([0-9a-f]{64})/);
+	return m ? m[1] : '';
+}
+
+function random_hex(bytes) {
+	let res = run_cmd('head -c ' + bytes + ' /dev/urandom | hexdump -v -e \'/1 "%02x"\'');
+	return trim(res.output);
+}
+
+function url_decode(s) {
+	let str = replace('' + s, /\+/g, ' ');
+	return replace(str, /%([0-9a-fA-F]{2})/g, (m, h) => chr(hex(h)));
+}
+
+function parse_query(qs) {
+	let res = {};
+	if (!qs) return res;
+	for (let pair in split(qs, '&')) {
+		let idx = index(pair, '=');
+		if (idx < 0) continue;
+		let k = url_decode(substr(pair, 0, idx));
+		let v = url_decode(substr(pair, idx + 1));
+		res[k] = v;
+	}
+	return res;
+}
+
+function read_body_json() {
+	let len = int(getenv('CONTENT_LENGTH') || 0);
+	if (len <= 0) return {};
+	let raw = fs.stdin.read(len);
+	if (!raw) return {};
+	try {
+		return json(raw);
+	} catch (e) {
+		return null;
+	}
+}
+
+function get_cookie(name) {
+	let c = getenv('HTTP_COOKIE') || '';
+	for (let part in split(c, ';')) {
+		let p = trim(part);
+		let eq = index(p, '=');
+		if (eq > 0 && substr(p, 0, eq) == name) {
+			return substr(p, eq + 1);
+		}
+	}
+	return null;
+}
+
+// --- Settings & Auth ---
+
+function load_settings() {
+	let def = {
+		ipset_url: DEFAULT_IPSET_URL,
+		v2raya_proxy: 'socks5h://127.0.0.1:20170',
+		max_backups: 3
+	};
+	let raw = fs.readfile(SETTINGS_FILE);
+	if (!raw) return def;
+	try {
+		let s = json(raw);
+		return {
+			ipset_url: s.ipset_url || def.ipset_url,
+			v2raya_proxy: s.v2raya_proxy || def.v2raya_proxy,
+			max_backups: int(s.max_backups || def.max_backups)
+		};
+	} catch (e) {
+		return def;
+	}
+}
+
+function save_settings(s) {
+	fs.writefile(SETTINGS_FILE, sprintf('%J\n', s));
+}
+
+function load_auth() {
+	let raw = fs.readfile(AUTH_FILE);
+	if (!raw) return null;
+	try {
+		return json(raw);
+	} catch (e) {
+		return null;
+	}
+}
+
+function set_password(pw) {
+	let salt = random_hex(16);
+	let hash = sha256_str(salt + ':' + pw);
+	fs.writefile(AUTH_FILE, sprintf('%J\n', { salt: salt, hash: hash }));
+	run_cmd('chmod 600 ' + shell_quote(AUTH_FILE));
+}
+
+function verify_password(pw) {
+	let auth = load_auth();
+	if (!auth) return false;
+	return sha256_str(auth.salt + ':' + pw) == auth.hash;
+}
+
+function check_session() {
+	let sid = get_cookie('z2w_sid');
+	if (!sid || !match(sid, /^[0-9a-f]{32,64}$/)) return false;
+	let f = SESSION_DIR + '/' + sid;
+	let st = fs.stat(f);
+	if (!st) return false;
+	let raw = fs.readfile(f);
+	let exp = int(raw || 0);
+	if (exp < time()) {
+		fs.unlink(f);
+		return false;
+	}
+	return true;
+}
+
+function create_session() {
+	let sid = random_hex(24);
+	let exp = time() + 86400;
+	fs.writefile(SESSION_DIR + '/' + sid, '' + exp);
+	return sid;
+}
+
+// --- Backups ---
+
+function make_backup(kind, filepath) {
+	let st = fs.stat(filepath);
+	if (!st) return;
+	let bdir = BACKUP_DIR + '/' + kind;
+	if (!fs.stat(bdir)) fs.mkdir(bdir);
+	let ts = now_stamp();
+	let dst = bdir + '/' + ts + '.bak';
+	if (fs.stat(dst)) dst = bdir + '/' + ts + '_' + random_hex(2) + '.bak';
+	run_cmd('cp -p ' + shell_quote(filepath) + ' ' + shell_quote(dst));
+
+	let settings = load_settings();
+	let max_b = (kind == 'ipset_all') ? 2 : (settings.max_backups || 3);
+	let files = sort(filter(fs.lsdir(bdir) || [], (n) => match(n, /\.bak$/)));
+	while (length(files) > max_b) {
+		let oldest = shift(files);
+		fs.unlink(bdir + '/' + oldest);
+	}
+}
+
+function list_backups(kind) {
+	let bdir = BACKUP_DIR + '/' + kind;
+	let files = reverse(sort(filter(fs.lsdir(bdir) || [], (n) => match(n, /\.bak$/))));
+	let out = [];
+	for (let f in files) {
+		let st = fs.stat(bdir + '/' + f);
+		push(out, {
+			name: f,
+			size: st ? st.size : 0,
+			mtime: st ? st.mtime : 0
+		});
+	}
+	return out;
+}
+
+function restore_backup(kind, name, target_path) {
+	if (!match(name, /^[0-9a-f_]+\.bak$/)) return { ok: false, error: 'Invalid backup name' };
+	let src = BACKUP_DIR + '/' + kind + '/' + name;
+	if (!fs.stat(src)) return { ok: false, error: 'Backup not found' };
+	make_backup(kind, target_path);
+	let res = run_cmd('cp -p ' + shell_quote(src) + ' ' + shell_quote(target_path));
+	return { ok: res.code == 0, error: res.output };
+}
+
+// --- Service Status ---
+
+function get_service_status() {
+	let pid_res = run_cmd('pidof nfqws2');
+	let pids = filter(split(trim(pid_res.output), /[ \t\r\n]+/), (x) => match(x, /^[0-9]+$/));
+	let running = length(pids) > 0;
+	let pid = running ? pids[0] : null;
+	let ram_kb = 0;
+	let uptime_sec = 0;
+
+	if (running) {
+		for (let p in pids) {
+			let st = fs.readfile('/proc/' + p + '/status');
+			if (st) {
+				let m = match(st, /VmRSS:[ \t]+([0-9]+)[ \t]+kB/);
+				if (m) ram_kb += int(m[1]);
+			}
+		}
+		let pst = fs.stat('/proc/' + pid);
+		if (pst) {
+			uptime_sec = time() - pst.mtime;
+			if (uptime_sec < 0) uptime_sec = 0;
+		}
+	}
+
+	let cfg_raw = fs.readfile(Z2_CONFIG) || '';
+	let enabled = false;
+	for (let line in split(cfg_raw, /\r?\n/)) {
+		let m = match(line, /^[ \t]*NFQWS2_ENABLE[ \t]*=[ \t]*['"]?([01])['"]?/);
+		if (m) {
+			enabled = (m[1] == '1');
+			break;
+		}
+	}
+
+	return {
+		running: running,
+		enabled: enabled,
+		pids: pids,
+		ram_kb: ram_kb,
+		uptime_sec: uptime_sec
+	};
+}
+
+// --- Config Parsing & Writing (POSIX ERE safe) ---
+
+function extract_nfqws2_opt(raw) {
+	let lines = split(raw, /\r?\n/);
+	let in_opt = false;
+	let quote_ch = '';
+	let buf = [];
+
+	for (let line in lines) {
+		if (!in_opt) {
+			let m = match(line, /^[ \t]*NFQWS2_OPT[ \t]*=[ \t]*(["'])(.*)$/);
+			if (m) {
+				quote_ch = m[1];
+				let rest = m[2];
+				let end_idx = index(rest, quote_ch);
+				if (end_idx >= 0) {
+					return { found: true, value: substr(rest, 0, end_idx) };
+				}
+				in_opt = true;
+				if (length(rest) > 0) push(buf, rest);
+			}
+		} else {
+			let end_idx = index(line, quote_ch);
+			if (end_idx >= 0) {
+				let before = substr(line, 0, end_idx);
+				if (length(before) > 0) push(buf, before);
+				return { found: true, value: join('\n', buf) };
+			}
+			push(buf, line);
+		}
+	}
+	return { found: false, value: '' };
+}
+
+function replace_nfqws2_opt(raw, new_opt_block) {
+	let lines = split(raw, /\r?\n/);
+	let out = [];
+	let in_opt = false;
+	let quote_ch = '';
+	let replaced = false;
+
+	for (let line in lines) {
+		if (!in_opt) {
+			let m = match(line, /^[ \t]*NFQWS2_OPT[ \t]*=[ \t]*(["'])(.*)$/);
+			if (m) {
+				quote_ch = m[1];
+				let rest = m[2];
+				if (index(rest, quote_ch) >= 0) {
+					push(out, new_opt_block);
+					replaced = true;
+				} else {
+					in_opt = true;
+				}
+			} else {
+				push(out, line);
+			}
+		} else {
+			if (index(line, quote_ch) >= 0) {
+				in_opt = false;
+				push(out, new_opt_block);
+				replaced = true;
+			}
+		}
+	}
+	if (!replaced) push(out, new_opt_block);
+	return join('\n', out);
+}
+
+function tokenize_args(str) {
+	let tokens = [];
+	let cur = '';
+	let in_q = '';
+	let n = length(str);
+	for (let i = 0; i < n; i++) {
+		let ch = substr(str, i, 1);
+		if (in_q != '') {
+			cur += ch;
+			if (ch == in_q) in_q = '';
+		} else if (ch == '"' || ch == "'") {
+			in_q = ch;
+			cur += ch;
+		} else if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') {
+			if (length(cur) > 0) {
+				push(tokens, cur);
+				cur = '';
+			}
+		} else {
+			cur += ch;
+		}
+	}
+	if (length(cur) > 0) push(tokens, cur);
+	return tokens;
+}
+
+function split_opt_blocks(opt_val) {
+	let tokens = tokenize_args(opt_val);
+	let global_blobs = [];
+	let blocks = [];
+	let cur = [];
+	let in_preamble = true;
+
+	for (let tok in tokens) {
+		if (tok == '--new') {
+			in_preamble = false;
+			if (length(cur) > 0) {
+				push(blocks, { enabled: true, raw: join(' ', cur) });
+				cur = [];
+			}
+			continue;
+		}
+		if (in_preamble && substr(tok, 0, 7) == '--blob=') {
+			push(global_blobs, tok);
+			continue;
+		}
+		in_preamble = false;
+		push(cur, tok);
+	}
+	if (length(cur) > 0) {
+		push(blocks, { enabled: true, raw: join(' ', cur) });
+	}
+	return { global_blobs: join('\n', global_blobs), blocks: blocks };
+}
+
+function parse_z2_config() {
+	let raw = fs.readfile(Z2_CONFIG) || '';
+	let vars = {};
+	let keys_list = [
+		'NFQWS2_ENABLE', 'INIT_APPLY_FW', 'MODE_FILTER',
+		'NFQWS2_PORTS_TCP', 'NFQWS2_PORTS_UDP',
+		'NFQWS2_TCP_PKT_OUT', 'NFQWS2_TCP_PKT_IN',
+		'NFQWS2_UDP_PKT_OUT', 'NFQWS2_UDP_PKT_IN',
+		'AUTOHOSTLIST_RETRANS_THRESHOLD', 'AUTOHOSTLIST_FAIL_THRESHOLD',
+		'AUTOHOSTLIST_FAIL_TIME', 'AUTOHOSTLIST_DEBUGLOG'
+	];
+
+	for (let k in keys_list) {
+		vars[k] = '';
+	}
+	for (let line in split(raw, /\r?\n/)) {
+		for (let k in keys_list) {
+			let re = regexp('^[ \\t]*' + k + '[ \\t]*=[ \\t]*[\'"]?([^\r\n\'"]*)[\'"]?');
+			let m = match(line, re);
+			if (m) vars[k] = trim(m[1]);
+		}
+	}
+
+	let opt = extract_nfqws2_opt(raw);
+	let parsed_opt = split_opt_blocks(opt.value);
+	let blocks = parsed_opt.blocks;
+
+	let disabled = [];
+	let d_raw = fs.readfile(DISABLED_BLOCKS_FILE);
+	if (d_raw) {
+		try { disabled = json(d_raw); } catch (e) { disabled = []; }
+	}
+
+	let fakes = sort(filter(fs.lsdir(Z2_FAKE_DIR) || [], (n) => n != '.' && n != '..'));
+	let ipsets = sort(filter(fs.lsdir(Z2_IPSET_DIR) || [], (n) => match(n, /\.txt$/)));
+
+	return {
+		raw: raw,
+		vars: vars,
+		global_blobs: parsed_opt.global_blobs,
+		blocks: blocks,
+		disabled_blocks: disabled,
+		fakes: fakes,
+		ipsets: ipsets,
+		backups: list_backups('config')
+	};
+}
+
+function update_z2_config_structured(payload) {
+	let raw = fs.readfile(Z2_CONFIG) || '';
+	make_backup('config', Z2_CONFIG);
+
+	let vars = payload.vars || {};
+	let lines = split(raw, /\r?\n/);
+	for (let k in keys(vars)) {
+		if (!match(k, /^[A-Z0-9_]+$/)) continue;
+		let v = replace('' + vars[k], /["\r\n]/g, '');
+		let re = regexp('^[ \\t]*' + k + '[ \\t]*=');
+		let found = false;
+		for (let i = 0; i < length(lines); i++) {
+			if (match(lines[i], re)) {
+				lines[i] = k + '=' + v;
+				found = true;
+				break;
+			}
+		}
+		if (!found) push(lines, k + '=' + v);
+	}
+	raw = join('\n', lines);
+
+	if (payload.blocks != null) {
+		let active = [];
+		let disabled = [];
+		for (let b in payload.blocks) {
+			let txt = trim('' + (b.raw || ''));
+			if (!txt) continue;
+			if (b.enabled === false) {
+				push(disabled, { enabled: false, raw: txt, label: b.label || '' });
+			} else {
+				push(active, txt);
+			}
+		}
+		fs.writefile(DISABLED_BLOCKS_FILE, sprintf('%J\n', disabled));
+
+		let gblobs = trim('' + (payload.global_blobs || ''));
+		let opt_parts = [];
+		if (length(gblobs) > 0) push(opt_parts, gblobs);
+		if (length(active) > 0) push(opt_parts, join('\n--new\n', active));
+		let opt_block = 'NFQWS2_OPT="\n' + join('\n', opt_parts) + '\n"';
+		raw = replace_nfqws2_opt(raw, opt_block);
+	}
+
+	fs.writefile(Z2_CONFIG, raw);
+}
+
+// --- v2rayA RoutingA / Xray Intersection ---
+
+function get_v2raya_proxy_domains() {
+	let domains = {};
+	let found_source = '';
+	let candidates = [
+		'/etc/v2raya/config.json',
+		'/var/run/v2raya/config.json',
+		'/tmp/v2raya/config.json'
+	];
+
+	let ps_res = run_cmd('ps w | grep xray | grep -v grep');
+	let cm = match(ps_res.output, /-c[ \t]+([^ \t\r\n]+)/);
+	if (cm && !(cm[1] in candidates)) unshift(candidates, cm[1]);
+
+	let cfg = null;
+	for (let c in candidates) {
+		let r = fs.readfile(c);
+		if (r) {
+			try {
+				cfg = json(r);
+				found_source = c;
+				break;
+			} catch (e) {}
+		}
+	}
+
+	if (cfg && cfg.routing && cfg.routing.rules) {
+		for (let rule in cfg.routing.rules) {
+			let tag = rule.outboundTag || '';
+			if (tag == 'direct' || tag == 'block' || tag == '') continue;
+			if (rule.domain) {
+				for (let d in rule.domain) {
+					let clean = replace(d, /^(domain:|full:|keyword:|regexp:)/, '');
+					clean = lc(trim(clean));
+					if (clean && !match(clean, /^geosite:/)) {
+						domains[clean] = tag;
+					}
+				}
+			}
+		}
+	}
+
+	return { source: found_source, domains: domains };
+}
+
+function check_v2raya_match(domain, v2_map) {
+	let d = lc(trim(domain));
+	if (!d || length(keys(v2_map)) == 0) return null;
+	if (v2_map[d]) return v2_map[d];
+	let parts = split(d, '.');
+	for (let i = 1; i < length(parts) - 1; i++) {
+		let parent = join('.', slice(parts, i));
+		if (v2_map[parent]) return v2_map[parent];
+	}
+	return null;
+}
+
+// --- Domain & IP List Managers ---
+
+function normalize_domain(line) {
+	let s = trim(line);
+	if (!s || substr(s, 0, 1) == '#') return s;
+	s = replace(s, /^https?:\/\//i, '');
+	s = replace(s, /\/.*$/, '');
+	s = replace(s, /:[0-9]+$/, '');
+	s = replace(s, /[ \t\r\n]+/g, '');
+	s = lc(s);
+	return s;
+}
+
+function get_list_data(kind) {
+	let path = LIST_FILES[kind];
+	if (!path) return null;
+	let raw = fs.readfile(path) || '';
+	let lines = split(raw, /\r?\n/);
+	let v2 = (kind == 'hosts_user') ? get_v2raya_proxy_domains() : { source: '', domains: {} };
+
+	let items = [];
+	for (let i = 0; i < length(lines); i++) {
+		let l = lines[i];
+		if (i == length(lines) - 1 && l == '') continue;
+		let is_comment = (trim(l) == '' || substr(trim(l), 0, 1) == '#');
+		let conflict = (!is_comment && kind == 'hosts_user') ? check_v2raya_match(l, v2.domains) : null;
+		push(items, {
+			text: l,
+			comment: is_comment,
+			v2raya: conflict
+		});
+	}
+
+	return {
+		items: items,
+		v2raya_source: v2.source,
+		v2raya_count: length(keys(v2.domains)),
+		backups: list_backups(kind)
+	};
+}
+
+function save_list_data(kind, lines_arr) {
+	let path = LIST_FILES[kind];
+	if (!path) return { ok: false, error: 'Unknown list' };
+	make_backup(kind, path);
+
+	let seen = {};
+	let out = [];
+	let is_domain = (kind == 'hosts_user' || kind == 'hosts_exclude');
+
+	for (let raw_l in lines_arr) {
+		let l = '' + raw_l;
+		let t = trim(l);
+		if (t == '') continue;
+		if (substr(t, 0, 1) == '#') {
+			push(out, l);
+			continue;
+		}
+		let norm = is_domain ? normalize_domain(t) : replace(t, /[ \t\r\n]+/g, '');
+		if (!norm) continue;
+		if (seen[norm]) continue;
+		seen[norm] = true;
+		push(out, norm);
+	}
+
+	fs.writefile(path, join('\n', out) + '\n');
+	return { ok: true, count: length(out) };
+}
+
+// --- ipset-all.txt Stats, Lookup & Update ---
+
+function get_ipset_all_stats() {
+	let path = LIST_FILES.ipset_all;
+	let st = fs.stat(path);
+	let count = 0;
+	if (st) {
+		let res = run_cmd('grep -vcE "^(#|$)" ' + shell_quote(path));
+		count = int(trim(res.output) || 0);
+	}
+	let cron_res = run_cmd('grep -F ' + shell_quote(CRON_MARKER) + ' ' + shell_quote(CRON_FILE) + ' 2>/dev/null');
+	let cron_enabled = (cron_res.code == 0 && length(trim(cron_res.output)) > 0);
+	let settings = load_settings();
+
+	return {
+		exists: !!st,
+		size: st ? st.size : 0,
+		mtime: st ? st.mtime : 0,
+		count: count,
+		url: settings.ipset_url,
+		cron_enabled: cron_enabled,
+		backups: list_backups('ipset_all')
+	};
+}
+
+function check_ip_in_ipset(target) {
+	let path = LIST_FILES.ipset_all;
+	if (!fs.stat(path)) return { ok: false, error: 'ipset-all.txt not found' };
+
+	let ips = [];
+	let clean = normalize_domain(target);
+	if (match(clean, /^([0-9]{1,3}\.){3}[0-9]{1,3}$/)) {
+		push(ips, clean);
+	} else {
+		let ns = run_cmd('nslookup ' + shell_quote(clean));
+		for (let line in split(ns.output, /\n/)) {
+			let m = match(line, /^Address([ \t]+[0-9]+)?:[ \t]+([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)/);
+			if (m) push(ips, m[2]);
+		}
+	}
+
+	if (length(ips) == 0) {
+		return { ok: true, target: clean, ips: [], matches: [] };
+	}
+
+	let ip_list = join(',', ips);
+	let awk_cmd = 'awk -v ips=' + shell_quote(ip_list) + ' \'' +
+		'function ip2int(ip,   a,n) { split(ip,a,"."); return ((a[1]*256+a[2])*256+a[3])*256+a[4]; } ' +
+		'BEGIN { n=split(ips, q, ","); for(i=1;i<=n;i++) qi[i]=ip2int(q[i]); } ' +
+		'/^#/ || /^$/ { next } ' +
+		'{ split($0, p, "/"); net=ip2int(p[1]); mask=(p[2]!="")?int(p[2]):32; ' +
+		'  pow=2^(32-mask); net_base=int(net/pow)*pow; ' +
+		'  for(i=1;i<=n;i++) { if (qi[i] >= net_base && qi[i] < net_base + pow) print q[i] " -> " $0; } ' +
+		'}\' ' + shell_quote(path);
+
+	let res = run_cmd(awk_cmd);
+	let matches = filter(split(trim(res.output), /\n/), (x) => length(x) > 0);
+	return {
+		ok: true,
+		target: clean,
+		ips: ips,
+		matches: matches
+	};
+}
+
+function update_ipset_all() {
+	let settings = load_settings();
+	let url = settings.ipset_url || DEFAULT_IPSET_URL;
+	let tmp = '/tmp/zapret2-web/ipset-all.dl';
+	let used_proxy = false;
+
+	let res = run_cmd('curl -fsSL --connect-timeout 10 --max-time 60 -o ' + shell_quote(tmp) + ' ' + shell_quote(url));
+	if (res.code != 0 && settings.v2raya_proxy) {
+		used_proxy = true;
+		res = run_cmd('curl -fsSL --connect-timeout 10 --max-time 60 -x ' + shell_quote(settings.v2raya_proxy) + ' -o ' + shell_quote(tmp) + ' ' + shell_quote(url));
+	}
+
+	if (res.code != 0) {
+		fs.unlink(tmp);
+		return { ok: false, error: 'Download failed: ' + res.output };
+	}
+
+	let st = fs.stat(tmp);
+	if (!st || st.size < 500) {
+		fs.unlink(tmp);
+		return { ok: false, error: 'Downloaded file is too small or empty' };
+	}
+
+	let check = run_cmd('grep -cE "^[0-9]{1,3}\\.[0-9]{1,3}\\.[0-9]{1,3}\\.[0-9]{1,3}" ' + shell_quote(tmp));
+	let valid_lines = int(trim(check.output) || 0);
+	if (valid_lines < 50) {
+		fs.unlink(tmp);
+		return { ok: false, error: 'Invalid ipset content (valid IPv4 lines: ' + valid_lines + ')' };
+	}
+
+	make_backup('ipset_all', LIST_FILES.ipset_all);
+	let mv = run_cmd('mv -f ' + shell_quote(tmp) + ' ' + shell_quote(LIST_FILES.ipset_all));
+	if (mv.code != 0) {
+		return { ok: false, error: 'Failed to replace file: ' + mv.output };
+	}
+
+	return { ok: true, count: valid_lines, used_proxy: used_proxy };
+}
+
+function toggle_ipset_cron(enable) {
+	let raw = fs.readfile(CRON_FILE) || '';
+	let lines = filter(split(raw, /\r?\n/), (l) => index(l, CRON_MARKER) < 0 && l != '');
+	if (enable) {
+		push(lines, '0 4 * * 0 ' + APP_DIR + '/cgi-bin/cron-ipset.sh ' + CRON_MARKER);
+	}
+	fs.writefile(CRON_FILE, join('\n', lines) + '\n');
+	run_cmd('/etc/init.d/cron restart');
+	return { ok: true, cron_enabled: !!enable };
+}
+
+// --- Diagnostics & Logs ---
+
+function diag_domain(domain) {
+	let d = normalize_domain(domain);
+	if (!d || !match(d, /^[a-z0-9.-]+$/)) {
+		return { ok: false, error: 'Invalid domain' };
+	}
+
+	let ns_res = run_cmd('nslookup ' + shell_quote(d));
+	let curl_res = run_cmd('curl -I -sS -o /dev/null --connect-timeout 5 --max-time 10 -w "HTTP_CODE=%{http_code}\\nREMOTE_IP=%{remote_ip}\\nTIME_DNS=%{time_namelookup}\\nTIME_CONNECT=%{time_connect}\\nTIME_TLS=%{time_appconnect}\\nTIME_TOTAL=%{time_total}\\n" ' + shell_quote('https://' + d + '/'));
+
+	let in_hosts = run_cmd('grep -Fxi ' + shell_quote(d) + ' ' + shell_quote(LIST_FILES.hosts_user)).code == 0;
+	let in_exclude = run_cmd('grep -Fxi ' + shell_quote(d) + ' ' + shell_quote(LIST_FILES.hosts_exclude)).code == 0;
+	let v2 = get_v2raya_proxy_domains();
+	let v2_tag = check_v2raya_match(d, v2.domains);
+	let ip_check = check_ip_in_ipset(d);
+
+	return {
+		ok: true,
+		domain: d,
+		nslookup: ns_res.output,
+		curl_code: curl_res.code,
+		curl_output: curl_res.output,
+		lists: {
+			hosts_user: in_hosts,
+			hosts_exclude: in_exclude,
+			v2raya_tag: v2_tag,
+			ipset_matches: ip_check.matches || []
+		}
+	};
+}
+
+// --- Main Router ---
+
+ensure_dirs();
+let method = getenv('REQUEST_METHOD') || 'GET';
+let qs = parse_query(getenv('QUERY_STRING') || '');
+let action = qs.action || 'status';
+
+if (action == 'auth_status') {
+	let auth = load_auth();
+	send_json(200, {
+		initialized: !!auth,
+		authenticated: check_session()
+	});
+}
+
+if (action == 'setup_password' && method == 'POST') {
+	if (load_auth()) send_json(403, { error: 'Already initialized' });
+	let body = read_body_json();
+	if (!body || !body.password || length(body.password) < 4) {
+		send_json(400, { error: 'Password must be at least 4 characters' });
+	}
+	set_password(body.password);
+	let sid = create_session();
+	send_json(200, { ok: true }, ['Set-Cookie: z2w_sid=' + sid + '; Path=/; HttpOnly; SameSite=Strict']);
+}
+
+if (action == 'login' && method == 'POST') {
+	let body = read_body_json();
+	if (!body || !body.password) send_json(400, { error: 'Missing password' });
+
+	let fails = int(fs.readfile(FAIL_FILE) || 0);
+	if (fails >= 5) {
+		let st = fs.stat(FAIL_FILE);
+		if (st && (time() - st.mtime) < 60) {
+			send_json(429, { error: 'Too many attempts. Wait 60 seconds.' });
+		}
+		fails = 0;
+	}
+
+	if (!verify_password(body.password)) {
+		fs.writefile(FAIL_FILE, '' + (fails + 1));
+		send_json(401, { error: 'Invalid password' });
+	}
+	fs.unlink(FAIL_FILE);
+	let sid = create_session();
+	send_json(200, { ok: true }, ['Set-Cookie: z2w_sid=' + sid + '; Path=/; HttpOnly; SameSite=Strict']);
+}
+
+if (action == 'logout') {
+	let sid = get_cookie('z2w_sid');
+	if (sid && match(sid, /^[0-9a-f]{32,64}$/)) fs.unlink(SESSION_DIR + '/' + sid);
+	send_json(200, { ok: true }, ['Set-Cookie: z2w_sid=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict']);
+}
+
+if (!check_session()) {
+	send_json(401, { error: 'Unauthorized' });
+}
+
+if (action == 'status') {
+	send_json(200, get_service_status());
+}
+
+if (action == 'service' && method == 'POST') {
+	let body = read_body_json();
+	let op = body ? body.op : '';
+	if (!(op in ['start', 'stop', 'restart'])) send_json(400, { error: 'Invalid operation' });
+	let res = run_cmd(Z2_INIT + ' ' + op);
+	send_json(200, {
+		ok: res.code == 0,
+		output: res.output,
+		status: get_service_status()
+	});
+}
+
+if (action == 'config_get') {
+	send_json(200, parse_z2_config());
+}
+
+if (action == 'config_save' && method == 'POST') {
+	let body = read_body_json();
+	if (!body) send_json(400, { error: 'Invalid JSON' });
+	if (body.raw != null) {
+		make_backup('config', Z2_CONFIG);
+		fs.writefile(Z2_CONFIG, '' + body.raw);
+	} else {
+		update_z2_config_structured(body);
+	}
+	let svc = null;
+	if (body.restart) {
+		let r = run_cmd(Z2_INIT + ' restart');
+		svc = { ok: r.code == 0, output: r.output, status: get_service_status() };
+	}
+	send_json(200, { ok: true, service: svc, config: parse_z2_config() });
+}
+
+if (action == 'config_restore' && method == 'POST') {
+	let body = read_body_json();
+	let res = restore_backup('config', body.name || '', Z2_CONFIG);
+	send_json(res.ok ? 200 : 400, { ok: res.ok, error: res.error, config: parse_z2_config() });
+}
+
+if (action == 'list_get') {
+	let data = get_list_data(qs.kind || 'hosts_user');
+	if (!data) send_json(400, { error: 'Unknown list' });
+	send_json(200, data);
+}
+
+if (action == 'list_save' && method == 'POST') {
+	let body = read_body_json();
+	if (!body || !body.kind || !body.lines) send_json(400, { error: 'Invalid payload' });
+	let res = save_list_data(body.kind, body.lines);
+	if (!res.ok) send_json(400, res);
+	let svc = null;
+	if (body.restart) {
+		let r = run_cmd(Z2_INIT + ' restart');
+		svc = { ok: r.code == 0, output: r.output, status: get_service_status() };
+	}
+	send_json(200, { ok: true, count: res.count, service: svc, list: get_list_data(body.kind) });
+}
+
+if (action == 'list_restore' && method == 'POST') {
+	let body = read_body_json();
+	let kind = body ? body.kind : '';
+	let path = LIST_FILES[kind];
+	if (!path) send_json(400, { error: 'Unknown list' });
+	let res = restore_backup(kind, body.name || '', path);
+	send_json(res.ok ? 200 : 400, { ok: res.ok, error: res.error, list: get_list_data(kind) });
+}
+
+if (action == 'ipset_stats') {
+	send_json(200, get_ipset_all_stats());
+}
+
+if (action == 'ipset_check') {
+	send_json(200, check_ip_in_ipset(qs.target || ''));
+}
+
+if (action == 'ipset_update' && method == 'POST') {
+	let res = update_ipset_all();
+	send_json(res.ok ? 200 : 500, { ok: res.ok, error: res.error, count: res.count, used_proxy: res.used_proxy, stats: get_ipset_all_stats() });
+}
+
+if (action == 'ipset_cron' && method == 'POST') {
+	let body = read_body_json();
+	send_json(200, toggle_ipset_cron(body && body.enable));
+}
+
+if (action == 'ipset_restore' && method == 'POST') {
+	let body = read_body_json();
+	let res = restore_backup('ipset_all', body.name || '', LIST_FILES.ipset_all);
+	send_json(res.ok ? 200 : 400, { ok: res.ok, error: res.error, stats: get_ipset_all_stats() });
+}
+
+if (action == 'diag') {
+	send_json(200, diag_domain(qs.domain || ''));
+}
+
+if (action == 'logs') {
+	let log_res = run_cmd('logread | grep -iE "zapret|nfqws" | tail -n 120');
+	let init_res = run_cmd(Z2_INIT + ' status');
+	send_json(200, {
+		logread: log_res.output,
+		init_status: init_res.output
+	});
+}
+
+if (action == 'settings_get') {
+	send_json(200, load_settings());
+}
+
+if (action == 'settings_save' && method == 'POST') {
+	let body = read_body_json();
+	if (!body) send_json(400, { error: 'Invalid JSON' });
+	let s = load_settings();
+	if (body.ipset_url) s.ipset_url = trim('' + body.ipset_url);
+	if (body.v2raya_proxy != null) s.v2raya_proxy = trim('' + body.v2raya_proxy);
+	if (body.max_backups) s.max_backups = int(body.max_backups);
+	save_settings(s);
+	send_json(200, { ok: true, settings: s });
+}
+
+if (action == 'change_password' && method == 'POST') {
+	let body = read_body_json();
+	if (!body || !body.old_password || !body.new_password) {
+		send_json(400, { error: 'Missing password fields' });
+	}
+	if (!verify_password(body.old_password)) {
+		send_json(403, { error: 'Current password is incorrect' });
+	}
+	if (length(body.new_password) < 4) {
+		send_json(400, { error: 'New password must be at least 4 characters' });
+	}
+	set_password(body.new_password);
+	send_json(200, { ok: true });
+}
+
+send_json(404, { error: 'Unknown action' });
